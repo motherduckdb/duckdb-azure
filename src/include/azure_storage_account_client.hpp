@@ -1,7 +1,9 @@
 #pragma once
 
+#include <memory>
 #include <string>
 
+#include <azure/core/http/policies/policy.hpp>
 #include <azure/storage/blobs/blob_service_client.hpp>
 #include <azure/storage/files/datalake/datalake_service_client.hpp>
 
@@ -34,4 +36,7 @@ struct AzureAccessToken {
 //! Mint a bearer token for `token_scope` from the credential chain configured in a credential_chain secret
 AzureAccessToken FetchAzureAccessToken(ClientContext &context, const KeyValueSecret &secret,
                                        const std::string &token_scope);
+
+//! Adds a policy to the pipeline of every storage client created afterwards, around all retries of an operation
+void AddStorageClientPolicy(std::unique_ptr<Azure::Core::Http::Policies::HttpPolicy> policy);
 } // namespace duckdb
