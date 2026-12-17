@@ -2,7 +2,8 @@
 
 #include "azure_parsed_url.hpp"
 #include "duckdb/common/assert.hpp"
-#include "duckdb/common/file_opener.hpp"
+#include "duckdb/common/file_lookup_info.hpp"
+#include "duckdb/main/context.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/logging/file_system_logger.hpp"
@@ -100,11 +101,10 @@ public:
 	const AzureOptions options;
 };
 
-class AzureStorageFileSystem : public FileSystem {
+class AzureStorageFileSystem : public BaseFileSystem {
 public:
 	// FS methods
-	duckdb::unique_ptr<FileHandle> OpenFile(const string &path, FileOpenFlags flags,
-	                                        optional_ptr<FileOpener> opener = nullptr) override;
+	duckdb::unique_ptr<FileHandle> OpenFile(Context &context, const string &path, FileOpenFlags flags) override;
 
 	void Read(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override;
 	int64_t Read(FileHandle &handle, void *buffer, int64_t nr_bytes) override;
@@ -114,7 +114,7 @@ public:
 	bool OnDiskFile(FileHandle &handle) override {
 		return false;
 	}
-	bool IsPipe(const string &filename, optional_ptr<FileOpener> opener = nullptr) override {
+	bool IsPipe(Context &context, const string &filename) override {
 		return false;
 	}
 	int64_t GetFileSize(FileHandle &handle) override;
@@ -130,28 +130,27 @@ public:
 	}
 
 protected:
-	unique_ptr<FileHandle> OpenFileExtended(const OpenFileInfo &info, FileOpenFlags flags,
-	                                        optional_ptr<FileOpener> opener) override;
+	unique_ptr<FileHandle> OpenFileExtended(Context &context, const OpenFileInfo &info, FileOpenFlags flags) override;
 
 	bool SupportsOpenFileExtended() const override {
 		return true;
 	}
 
 	virtual duckdb::unique_ptr<AzureFileHandle> CreateHandle(const OpenFileInfo &info, FileOpenFlags flags,
-	                                                         optional_ptr<FileOpener> opener) = 0;
+	                                                         Context &context) = 0;
 	virtual void ReadRange(AzureFileHandle &handle, idx_t file_offset, char *buffer_out, idx_t buffer_out_len) = 0;
 
 	virtual const string &GetContextPrefix() const = 0;
 	//! `catalog` as in ConnectToBlobStorageAccount: the catalog the storage context resolves its secret for
-	shared_ptr<AzureContextState> GetOrCreateStorageContext(optional_ptr<FileOpener> opener, const string &path,
+	shared_ptr<AzureContextState> GetOrCreateStorageContext(Context &context, const string &path,
 	                                                        const AzureParsedUrl &parsed_url,
 	                                                        const Identifier &catalog = Identifier());
-	virtual shared_ptr<AzureContextState> CreateStorageContext(optional_ptr<FileOpener> opener, const string &path,
+	virtual shared_ptr<AzureContextState> CreateStorageContext(Context &context, const string &path,
 	                                                           const AzureParsedUrl &parsed_url,
 	                                                           const Identifier &catalog) = 0;
 
 	virtual void LoadRemoteFileInfo(AzureFileHandle &handle) = 0;
-	static AzureOptions ParseAzureOptions(optional_ptr<FileOpener> opener);
+	static AzureOptions ParseAzureOptions(Context &context);
 	// The path with a trailing '/': the spelling of a directory, for listings and secret lookups (see LookupSecret)
 	static string AsDirectoryPath(const string &path);
 
