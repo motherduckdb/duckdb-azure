@@ -152,6 +152,35 @@ static SocketFilter GetSocketFilter(Context &context) {
 	return entry ? entry->filter : nullptr;
 }
 
+namespace {
+struct ImplicitCredentialsDisabledEntry : public ObjectCacheEntry {
+	static string ObjectType() {
+		return "azure_implicit_credentials_disabled";
+	}
+	string GetObjectType() override {
+		return ObjectType();
+	}
+	//! Never evicted, since that would allow the credentials again
+	optional_idx GetEstimatedCacheMemory() const override {
+		return optional_idx();
+	}
+};
+} // namespace
+
+void DisableImplicitAzureCredentials(DatabaseInstance &db) {
+	db.GetObjectCache().Put(ImplicitCredentialsDisabledEntry::ObjectType(),
+	                        make_shared_ptr<ImplicitCredentialsDisabledEntry>());
+}
+
+static void CheckImplicitCredentialsAllowed(Context &context, const string &provider) {
+	auto &db = context.GetDatabase();
+	if (db.GetObjectCache().Get<ImplicitCredentialsDisabledEntry>(ImplicitCredentialsDisabledEntry::ObjectType())) {
+		throw InvalidInputException("Azure secrets with PROVIDER %s cannot be used here. Use a secret with PROVIDER "
+		                            "service_principal or access_token, or a CONNECTION_STRING, instead.",
+		                            provider);
+	}
+}
+
 template <typename T>
 static T ToClientOptions(const Azure::Core::Http::Policies::TransportOptions &transport_options,
                          Context &context) {
@@ -523,6 +552,7 @@ GetDfsStorageAccountClientFromConfigProvider(Context &context, const KeyValueSec
 static Azure::Storage::Blobs::BlobServiceClient
 GetBlobStorageAccountClientFromCredentialChainProvider(Context &context, const KeyValueSecret &secret,
                                                        const AzureParsedUrl &azure_parsed_url) {
+	CheckImplicitCredentialsAllowed(context, "credential_chain");
 	auto transport_options = GetTransportOptions(context, secret);
 	// Create credential chain
 	auto credential = CreateChainedTokenCredential(secret, transport_options);
@@ -537,6 +567,7 @@ GetBlobStorageAccountClientFromCredentialChainProvider(Context &context, const K
 static Azure::Storage::Files::DataLake::DataLakeServiceClient
 GetDfsStorageAccountClientFromCredentialChainProvider(Context &context, const KeyValueSecret &secret,
                                                       const AzureParsedUrl &azure_parsed_url) {
+	CheckImplicitCredentialsAllowed(context, "credential_chain");
 	auto transport_options = GetTransportOptions(context, secret);
 	// Create credential chain
 	auto credential = CreateChainedTokenCredential(secret, transport_options);
@@ -552,6 +583,7 @@ static std::shared_ptr<Azure::Identity::ManagedIdentityCredential>
 GetManagedIdentityCredential(Context &context, const KeyValueSecret &secret,
                              const Azure::Core::Http::Policies::TransportOptions &tp_opts) {
 	using namespace Azure::Identity;
+	CheckImplicitCredentialsAllowed(context, "managed_identity");
 
 	ManagedIdentityCredentialOptions mi_cred_options;
 	mi_cred_options.Transport = tp_opts;
@@ -748,6 +780,7 @@ static Azure::Storage::Blobs::BlobServiceClient GetBlobStorageAccountClient(Cont
 	// Credential chain secret equivalent
 	auto credential_chain = TryGetCurrentSetting(context, "azure_credential_chain");
 	if (!credential_chain.empty()) {
+		CheckImplicitCredentialsAllowed(context, "credential_chain");
 		auto credential = CreateChainedTokenCredential(credential_chain, transport_options);
 
 		return Azure::Storage::Blobs::BlobServiceClient(account_url, std::move(credential), blob_options);
