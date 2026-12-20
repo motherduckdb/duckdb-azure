@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -12,7 +13,10 @@
 
 #include "azure_parsed_url.hpp"
 
+struct sockaddr;
+
 namespace duckdb {
+class DatabaseInstance;
 
 class ClientContext;
 
@@ -41,4 +45,12 @@ AzureAccessToken FetchAzureAccessToken(ClientContext &context, const KeyValueSec
 
 //! Adds a policy to the pipeline of every storage client created afterwards, around all retries of an operation
 void AddStorageClientPolicy(std::unique_ptr<Azure::Core::Http::Policies::HttpPolicy> policy);
+
+//! Returns why a connection to the address is refused, or an empty string if it's allowed
+using SocketFilter = std::shared_ptr<const std::function<std::string(const sockaddr &)>>;
+
+//! Checks the resolved address of every connection opened by the storage and credential clients that are created for
+//! the database afterwards. Unlike a policy, it also covers the token requests of credentials and the hosts a name
+//! resolves to.
+void SetSocketFilter(DatabaseInstance &db, SocketFilter filter);
 } // namespace duckdb
