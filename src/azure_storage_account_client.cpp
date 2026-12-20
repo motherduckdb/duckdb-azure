@@ -129,6 +129,19 @@ void SetSocketFilter(SocketFilter filter) {
 	socket_filter = std::move(filter);
 }
 
+// Credential chains and managed identity find credentials in the process' environment: its Azure CLI login, workload
+// identity, environment variables or managed identity. Where the host filters connections, the process runs queries
+// for others, and those credentials are its own. Workload identity and environment credentials talk to Azure's public
+// login endpoint, so the socket filter alone does not stop them.
+static void RefuseAmbientCredentials(const string &provider) {
+	lock_guard<mutex> guard(socket_filter_lock);
+	if (socket_filter) {
+		throw InvalidInputException("Azure secrets with PROVIDER %s cannot be used here. Use a secret with PROVIDER "
+		                            "service_principal or access_token, or a CONNECTION_STRING, instead.",
+		                            provider);
+	}
+}
+
 template <typename T>
 static T ToClientOptions(const Azure::Core::Http::Policies::TransportOptions &transport_options,
                          optional_ptr<FileOpener> opener) {
@@ -233,6 +246,7 @@ ToTokenCredentialOptions(const Azure::Core::Http::Policies::TransportOptions &tr
 static std::shared_ptr<Azure::Core::Credentials::TokenCredential>
 CreateChainedTokenCredential(const std::string &chain,
                              const Azure::Core::Http::Policies::TransportOptions &transport_options) {
+	RefuseAmbientCredentials("credential_chain");
 	auto credential_options = ToTokenCredentialOptions(transport_options);
 
 	// Create credential chain
@@ -539,6 +553,7 @@ static std::shared_ptr<Azure::Identity::ManagedIdentityCredential>
 GetManagedIdentityCredential(optional_ptr<FileOpener> opener, const KeyValueSecret &secret,
                              const Azure::Core::Http::Policies::TransportOptions &tp_opts) {
 	using namespace Azure::Identity;
+	RefuseAmbientCredentials("managed_identity");
 
 	ManagedIdentityCredentialOptions mi_cred_options;
 	mi_cred_options.Transport = tp_opts;
