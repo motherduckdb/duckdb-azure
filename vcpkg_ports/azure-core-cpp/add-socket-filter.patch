@@ -1,0 +1,140 @@
+diff --git a/sdk/core/azure-core/inc/azure/core/http/curl_transport.hpp b/sdk/core/azure-core/inc/azure/core/http/curl_transport.hpp
+index 2ffd76c..e731f46 100644
+--- a/sdk/core/azure-core/inc/azure/core/http/curl_transport.hpp
++++ b/sdk/core/azure-core/inc/azure/core/http/curl_transport.hpp
+@@ -13,9 +13,12 @@
+ #include "azure/core/nullable.hpp"
+ 
+ #include <chrono>
++#include <functional>
+ #include <memory>
+ #include <string>
+ 
++struct sockaddr;
++
+ namespace Azure { namespace Core { namespace Http {
+   class CurlNetworkConnection;
+ 
+@@ -199,6 +202,17 @@ namespace Azure { namespace Core { namespace Http {
+      * @brief If set, enables libcurl's internal SSL session caching.
+      */
+     bool EnableCurlSslCaching = true;
++
++    /**
++     * @brief If set, called with the address of every socket the transport is about to connect,
++     * after name resolution. It returns an empty string to allow the connection, or why it is
++     * refused, which the transport then throws as a TransportException.
++     *
++     * @details Checking the resolved address, rather than the host name, also covers names that
++     * resolve to a different address than expected. Connections are only shared between
++     * transports that use the same filter object.
++     */
++    std::shared_ptr<const std::function<std::string(::sockaddr const&)>> SocketFilter;
+   };
+ 
+   /**
+diff --git a/sdk/core/azure-core/src/http/curl/curl.cpp b/sdk/core/azure-core/src/http/curl/curl.cpp
+index b9180c1..be51f21 100644
+--- a/sdk/core/azure-core/src/http/curl/curl.cpp
++++ b/sdk/core/azure-core/src/http/curl/curl.cpp
+@@ -68,6 +68,7 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cstdint>
+ #include <iomanip>
+ #include <sstream>
+ #include <string>
+@@ -1490,6 +1491,11 @@ inline std::string GetConnectionKey(
+ #endif
+   key.append(",");
+   key.append(std::to_string(GetConnectionTimeout(options, connectionTimeoutOverride)));
++  key.append(",");
++  key.append(
++      options.SocketFilter
++          ? std::to_string(reinterpret_cast<std::uintptr_t>(options.SocketFilter.get()))
++          : "0");
+ 
+   return key;
+ }
+@@ -1539,6 +1545,21 @@ void DumpCurlInfoToLog(std::string const& text, uint8_t* ptr, size_t size)
+ 
+ } // namespace
+ 
++curl_socket_t CurlConnection::CurlOpenSocketCallback(
++    void* connection,
++    curlsocktype,
++    struct curl_sockaddr* address)
++{
++  auto& self = *static_cast<CurlConnection*>(connection);
++  auto refused = (*self.m_socketFilter)(address->addr);
++  if (!refused.empty())
++  {
++    self.m_refusedConnection = std::move(refused);
++    return CURL_SOCKET_BAD;
++  }
++  return socket(address->family, address->socktype, address->protocol);
++}
++
+ int CurlConnection::CurlLoggingCallback(CURL*, curl_infotype type, char* data, size_t size, void*)
+ {
+   if (type == CURLINFO_TEXT)
+@@ -2388,6 +2409,18 @@ CurlConnection::CurlConnection(
+   }
+   CURLcode result;
+ 
++  if (options.SocketFilter)
++  {
++    m_socketFilter = options.SocketFilter;
++    if (!SetLibcurlOption(m_handle, CURLOPT_OPENSOCKETFUNCTION, CurlOpenSocketCallback, &result)
++        || !SetLibcurlOption(m_handle, CURLOPT_OPENSOCKETDATA, static_cast<void*>(this), &result))
++    {
++      throw Azure::Core::Http::TransportException(
++          _detail::DefaultFailedToGetNewConnectionTemplate + hostDisplayName
++          + ". Failed to set the socket filter. " + std::string(curl_easy_strerror(result)));
++    }
++  }
++
+   if (!options.EnableCurlSslCaching)
+   {
+     // Disable SSL session ID caching
+@@ -2653,6 +2686,12 @@ CurlConnection::CurlConnection(
+   }
+ 
+   auto performResult = curl_easy_perform(m_handle.get());
++  if (performResult != CURLE_OK && !m_refusedConnection.empty())
++  {
++    throw Http::TransportException(
++        _detail::DefaultFailedToGetNewConnectionTemplate + hostDisplayName + ". "
++        + m_refusedConnection);
++  }
+   if (performResult != CURLE_OK)
+   {
+ #if defined(AZ_PLATFORM_LINUX)
+diff --git a/sdk/core/azure-core/src/http/curl/curl_connection_private.hpp b/sdk/core/azure-core/src/http/curl/curl_connection_private.hpp
+index e4970b8..03adf2a 100644
+--- a/sdk/core/azure-core/src/http/curl/curl_connection_private.hpp
++++ b/sdk/core/azure-core/src/http/curl/curl_connection_private.hpp
+@@ -13,6 +13,8 @@
+ #include "azure/core/internal/unique_handle.hpp"
+ 
+ #include <chrono>
++#include <functional>
++#include <memory>
+ #include <string>
+ 
+ #if defined(_MSC_VER)
+@@ -177,6 +179,13 @@ namespace Azure { namespace Core {
+       bool m_enableCrlValidation{false};
+       // Allow the connection to proceed if retrieving the CRL failed.
+       bool m_allowFailedCrlRetrieval{true};
++      std::shared_ptr<const std::function<std::string(::sockaddr const&)>> m_socketFilter;
++      std::string m_refusedConnection;
++
++      static curl_socket_t CurlOpenSocketCallback(
++          void* connection,
++          curlsocktype purpose,
++          struct curl_sockaddr* address);
+ 
+       static int CurlLoggingCallback(
+           CURL* handle,

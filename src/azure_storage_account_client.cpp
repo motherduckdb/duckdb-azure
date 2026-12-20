@@ -121,6 +121,14 @@ void AddStorageClientPolicy(std::unique_ptr<Azure::Core::Http::Policies::HttpPol
 	storage_client_policies.push_back(std::move(policy));
 }
 
+static mutex socket_filter_lock;
+static SocketFilter socket_filter;
+
+void SetSocketFilter(SocketFilter filter) {
+	lock_guard<mutex> guard(socket_filter_lock);
+	socket_filter = std::move(filter);
+}
+
 template <typename T>
 static T ToClientOptions(const Azure::Core::Http::Policies::TransportOptions &transport_options,
                          optional_ptr<FileOpener> opener) {
@@ -326,6 +334,10 @@ CreateAccessTokenCredential(const KeyValueSecret &secret) {
 static std::shared_ptr<Azure::Core::Http::HttpTransport>
 CreateCurlTransport(const std::string &proxy, const std::string &proxy_username, const std::string &proxy_password) {
 	Azure::Core::Http::CurlTransportOptions curl_transport_options;
+	{
+		lock_guard<mutex> guard(socket_filter_lock);
+		curl_transport_options.SocketFilter = socket_filter;
+	}
 
 	if (!proxy.empty()) {
 		curl_transport_options.Proxy = proxy;
@@ -377,7 +389,15 @@ static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(const s
                                                                          const std::string &proxy_username,
                                                                          const std::string &proxy_password) {
 	Azure::Core::Http::Policies::TransportOptions transport_options;
-	if (transport_option_type == "default") {
+	bool has_socket_filter;
+	{
+		lock_guard<mutex> guard(socket_filter_lock);
+		has_socket_filter = socket_filter != nullptr;
+	}
+	// Only the curl transport applies the socket filter
+	if (transport_option_type == "default" && has_socket_filter) {
+		transport_options.Transport = CreateCurlTransport(proxy, proxy_username, proxy_password);
+	} else if (transport_option_type == "default") {
 #if !defined(_WIN32) && !defined(__APPLE__)
 		// The bundled curl can have a build-time CA path absent on the host; search common runtime locations.
 		transport_options.Transport = CreateCurlTransport(proxy, proxy_username, proxy_password);
@@ -521,6 +541,7 @@ GetManagedIdentityCredential(optional_ptr<FileOpener> opener, const KeyValueSecr
 	using namespace Azure::Identity;
 
 	ManagedIdentityCredentialOptions mi_cred_options;
+	mi_cred_options.Transport = tp_opts;
 	AddTokenRetryStatusCodes(mi_cred_options);
 
 	auto client_id = secret.TryGetValue("client_id");

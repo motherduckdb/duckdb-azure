@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -11,6 +12,8 @@
 #include "duckdb/main/secret/secret_manager.hpp"
 
 #include "azure_parsed_url.hpp"
+
+struct sockaddr;
 
 namespace duckdb {
 
@@ -30,4 +33,11 @@ const SecretMatch LookupSecret(optional_ptr<FileOpener> opener, const std::strin
 
 //! Adds a policy to the pipeline of every storage client created afterwards, around all retries of an operation
 void AddStorageClientPolicy(std::unique_ptr<Azure::Core::Http::Policies::HttpPolicy> policy);
+
+//! Returns why a connection to the address is refused, or an empty string if it's allowed
+using SocketFilter = std::shared_ptr<const std::function<std::string(const sockaddr &)>>;
+
+//! Checks the resolved address of every connection that storage and credential clients created afterwards open.
+//! Unlike a policy, it also covers the token requests of credentials and the hosts a name resolves to.
+void SetSocketFilter(SocketFilter filter);
 } // namespace duckdb
