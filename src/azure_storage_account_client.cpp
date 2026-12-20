@@ -12,6 +12,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/storage/object_cache.hpp"
 #include "http_logging_policy.hpp"
 #include "http_state_policy.hpp"
 #include <unordered_set>
@@ -119,6 +120,40 @@ static vector<std::unique_ptr<Azure::Core::Http::Policies::HttpPolicy>> storage_
 void AddStorageClientPolicy(std::unique_ptr<Azure::Core::Http::Policies::HttpPolicy> policy) {
 	lock_guard<mutex> guard(storage_client_policies_lock);
 	storage_client_policies.push_back(std::move(policy));
+}
+
+namespace {
+struct SocketFilterEntry : public ObjectCacheEntry {
+	explicit SocketFilterEntry(SocketFilter filter_p) : filter(std::move(filter_p)) {
+	}
+
+	static string ObjectType() {
+		return "azure_socket_filter";
+	}
+	string GetObjectType() override {
+		return ObjectType();
+	}
+	//! Never evicted, since that would let the database connect to any address
+	optional_idx GetEstimatedCacheMemory() const override {
+		return optional_idx();
+	}
+
+	const SocketFilter filter;
+};
+} // namespace
+
+void SetSocketFilter(DatabaseInstance &db, SocketFilter filter) {
+	db.GetObjectCache().Put(SocketFilterEntry::ObjectType(), make_shared_ptr<SocketFilterEntry>(std::move(filter)));
+}
+
+static SocketFilter GetSocketFilter(optional_ptr<FileOpener> opener) {
+	auto db = FileOpener::TryGetDatabase(opener);
+	if (!db) {
+		// Connecting anyway could bypass the filter of the database this is for
+		throw InternalException("Cannot connect to Azure without a database to get the socket filter from");
+	}
+	auto entry = db->GetObjectCache().Get<SocketFilterEntry>(SocketFilterEntry::ObjectType());
+	return entry ? entry->filter : nullptr;
 }
 
 template <typename T>
@@ -323,9 +358,12 @@ CreateAccessTokenCredential(const KeyValueSecret &secret) {
 	return std::make_shared<AccessTokenCredential>(access_token);
 }
 
-static std::shared_ptr<Azure::Core::Http::HttpTransport>
-CreateCurlTransport(const std::string &proxy, const std::string &proxy_username, const std::string &proxy_password) {
+static std::shared_ptr<Azure::Core::Http::HttpTransport> CreateCurlTransport(const std::string &proxy,
+                                                                             const std::string &proxy_username,
+                                                                             const std::string &proxy_password,
+                                                                             SocketFilter socket_filter) {
 	Azure::Core::Http::CurlTransportOptions curl_transport_options;
+	curl_transport_options.SocketFilter = std::move(socket_filter);
 
 	if (!proxy.empty()) {
 		curl_transport_options.Proxy = proxy;
@@ -372,15 +410,19 @@ CreateCurlTransport(const std::string &proxy, const std::string &proxy_username,
 	return std::make_shared<Azure::Core::Http::CurlTransport>(curl_transport_options);
 }
 
-static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(const std::string &transport_option_type,
-                                                                         const std::string &proxy,
-                                                                         const std::string &proxy_username,
-                                                                         const std::string &proxy_password) {
+static Azure::Core::Http::Policies::TransportOptions
+GetTransportOptions(optional_ptr<FileOpener> opener, const std::string &transport_option_type, const std::string &proxy,
+                    const std::string &proxy_username, const std::string &proxy_password) {
 	Azure::Core::Http::Policies::TransportOptions transport_options;
-	if (transport_option_type == "default") {
+	auto socket_filter = GetSocketFilter(opener);
+	if (socket_filter) {
+		// Only the curl transport applies the filter, so the setting must not be able to pick another one
+		transport_options.Transport =
+		    CreateCurlTransport(proxy, proxy_username, proxy_password, std::move(socket_filter));
+	} else if (transport_option_type == "default") {
 #if !defined(_WIN32) && !defined(__APPLE__)
 		// The bundled curl can have a build-time CA path absent on the host; search common runtime locations.
-		transport_options.Transport = CreateCurlTransport(proxy, proxy_username, proxy_password);
+		transport_options.Transport = CreateCurlTransport(proxy, proxy_username, proxy_password, nullptr);
 #else
 		if (!proxy.empty()) {
 			transport_options.HttpProxy = proxy;
@@ -395,7 +437,7 @@ static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(const s
 		}
 #endif
 	} else if (transport_option_type == "curl") {
-		transport_options.Transport = CreateCurlTransport(proxy, proxy_username, proxy_password);
+		transport_options.Transport = CreateCurlTransport(proxy, proxy_username, proxy_password, nullptr);
 	} else {
 		throw InvalidInputException("transport_option_type cannot take value '%s'", transport_option_type);
 	}
@@ -431,7 +473,7 @@ static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(optiona
 		http_proxy_password = http_proxy_password_val.ToString();
 	}
 
-	return GetTransportOptions(transport_option_type, http_proxy, http_proxy_username, http_proxy_password);
+	return GetTransportOptions(opener, transport_option_type, http_proxy, http_proxy_username, http_proxy_password);
 }
 
 static Azure::Storage::Blobs::BlobServiceClient
@@ -521,6 +563,7 @@ GetManagedIdentityCredential(optional_ptr<FileOpener> opener, const KeyValueSecr
 	using namespace Azure::Identity;
 
 	ManagedIdentityCredentialOptions mi_cred_options;
+	mi_cred_options.Transport = tp_opts;
 	AddTokenRetryStatusCodes(mi_cred_options);
 
 	auto client_id = secret.TryGetValue("client_id");
@@ -674,7 +717,8 @@ static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(optiona
 	auto http_proxy_user_name = TryGetCurrentSetting(opener, "azure_proxy_user_name");
 	auto http_proxy_password = TryGetCurrentSetting(opener, "azure_proxy_password");
 
-	return GetTransportOptions(azure_transport_option_type, http_proxy, http_proxy_user_name, http_proxy_password);
+	return GetTransportOptions(opener, azure_transport_option_type, http_proxy, http_proxy_user_name,
+	                           http_proxy_password);
 }
 
 static Azure::Storage::Blobs::BlobServiceClient GetBlobStorageAccountClient(optional_ptr<FileOpener> opener,
