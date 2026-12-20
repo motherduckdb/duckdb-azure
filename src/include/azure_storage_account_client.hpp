@@ -42,4 +42,9 @@ using SocketFilter = std::shared_ptr<const std::function<std::string(const socka
 //! the database afterwards. Unlike a policy, it also covers the token requests of credentials and the hosts a name
 //! resolves to.
 void SetSocketFilter(DatabaseInstance &db, SocketFilter filter);
+
+//! Refuses the credential_chain and managed_identity providers for the database. They find credentials
+//! that are not in the secret (the process' Azure CLI login, environment variables, workload identity or managed
+//! identity), which a host that runs queries for others must not lend to them.
+void DisableImplicitAzureCredentials(DatabaseInstance &db);
 } // namespace duckdb
