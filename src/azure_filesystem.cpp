@@ -276,7 +276,9 @@ static idx_t CountContextStates(RegisteredStateManager &registered_state) {
 shared_ptr<AzureContextState> AzureStorageFileSystem::GetOrCreateStorageContext(Context &context,
                                                                                 const string &path,
                                                                                 const AzureParsedUrl &parsed_url,
-                                                                                const Identifier &catalog) {
+                                                                                const Identifier &file_catalog) {
+	// a call that takes only a path carries the catalog on its services
+	const auto &catalog = file_catalog.empty() ? context.GetSecretCatalog() : file_catalog;
 	Value value;
 	bool azure_context_caching = true;
 	if (context.TryGetCurrentSetting("azure_context_caching", value)) {
