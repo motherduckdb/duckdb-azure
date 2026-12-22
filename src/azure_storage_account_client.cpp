@@ -3,6 +3,7 @@
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_opener.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -295,17 +296,40 @@ CreateChainedTokenCredential(const KeyValueSecret &secret,
 	return CreateChainedTokenCredential(chain, transport_options);
 }
 
+//! Reads the certificate through DuckDB's file system, so that its access restrictions apply, unlike when the SDK opens
+//! the path itself
+static std::string ReadClientCertificate(optional_ptr<FileOpener> opener, const std::string &path) {
+	// Reading it from a remote file system could need the very secret that this certificate belongs to
+	if (path.find("://") != std::string::npos) {
+		throw InvalidInputException("'client_certificate_path' must be a local path, not '%s'", path);
+	}
+	auto context = FileOpener::TryGetClientContext(opener);
+	auto db = FileOpener::TryGetDatabase(opener);
+	if (!context && !db) {
+		throw InternalException("Cannot read an Azure client certificate without a database");
+	}
+	auto &fs = context ? FileSystem::GetFileSystem(*context) : FileSystem::GetFileSystem(*db);
+	auto handle = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+	std::string content(NumericCast<size_t>(handle->GetFileSize()), '\0');
+	handle->Read(&content[0], content.size(), 0);
+	return content;
+}
+
 static std::shared_ptr<Azure::Core::Credentials::TokenCredential>
-CreateClientCredential(const std::string &tenant_id, const std::string &client_id, const std::string &client_secret,
-                       const std::string &client_certificate_path,
+CreateClientCredential(optional_ptr<FileOpener> opener, const std::string &tenant_id, const std::string &client_id,
+                       const std::string &client_secret, const std::string &client_certificate_path,
                        const Azure::Core::Http::Policies::TransportOptions &transport_options) {
 	auto credential_options = ToTokenCredentialOptions(transport_options);
 	if (!client_secret.empty()) {
 		return std::make_shared<Azure::Identity::ClientSecretCredential>(tenant_id, client_id, client_secret,
 		                                                                 credential_options);
 	} else if (!client_certificate_path.empty()) {
-		return std::make_shared<Azure::Identity::ClientCertificateCredential>(
-		    tenant_id, client_id, client_certificate_path, credential_options);
+		Azure::Identity::ClientCertificateCredentialOptions certificate_options;
+		static_cast<Azure::Core::Credentials::TokenCredentialOptions &>(certificate_options) = credential_options;
+		// The file holds both the certificate and its private key, and the SDK picks the PEM section it needs
+		const auto pem = ReadClientCertificate(opener, client_certificate_path);
+		return std::make_shared<Azure::Identity::ClientCertificateCredential>(tenant_id, client_id, pem, pem,
+		                                                                      certificate_options);
 	}
 
 	throw InvalidInputException("Failed to fetch key 'client_secret' or 'client_certificate_path' from secret "
@@ -313,7 +337,7 @@ CreateClientCredential(const std::string &tenant_id, const std::string &client_i
 }
 
 static std::shared_ptr<Azure::Core::Credentials::TokenCredential>
-CreateClientCredential(const KeyValueSecret &secret,
+CreateClientCredential(optional_ptr<FileOpener> opener, const KeyValueSecret &secret,
                        const Azure::Core::Http::Policies::TransportOptions &transport_options) {
 	constexpr bool error_on_missing = true;
 	auto tenant_id = secret.TryGetValue("tenant_id", error_on_missing);
@@ -325,8 +349,8 @@ CreateClientCredential(const KeyValueSecret &secret,
 	std::string client_certificate_path =
 	    client_certificate_path_val.IsNull() ? "" : client_certificate_path_val.ToString();
 
-	return CreateClientCredential(tenant_id.ToString(), client_id.ToString(), client_secret, client_certificate_path,
-	                              transport_options);
+	return CreateClientCredential(opener, tenant_id.ToString(), client_id.ToString(), client_secret,
+	                              client_certificate_path, transport_options);
 }
 
 class AccessTokenCredential : public Azure::Core::Credentials::TokenCredential {
@@ -621,7 +645,7 @@ static Azure::Storage::Blobs::BlobServiceClient
 GetBlobStorageAccountClientFromServicePrincipalProvider(optional_ptr<FileOpener> opener, const KeyValueSecret &secret,
                                                         const AzureParsedUrl &azure_parsed_url) {
 	auto transport_options = GetTransportOptions(opener, secret);
-	auto token_credential = CreateClientCredential(secret, transport_options);
+	auto token_credential = CreateClientCredential(opener, secret, transport_options);
 
 	auto account_url =
 	    azure_parsed_url.is_fully_qualified ? AccountUrl(azure_parsed_url) : AccountUrl(secret, DEFAULT_BLOB_ENDPOINT);
@@ -634,7 +658,7 @@ static Azure::Storage::Files::DataLake::DataLakeServiceClient
 GetDfsStorageAccountClientFromServicePrincipalProvider(optional_ptr<FileOpener> opener, const KeyValueSecret &secret,
                                                        const AzureParsedUrl &azure_parsed_url) {
 	auto transport_options = GetTransportOptions(opener, secret);
-	auto token_credential = CreateClientCredential(secret, transport_options);
+	auto token_credential = CreateClientCredential(opener, secret, transport_options);
 
 	auto account_url =
 	    azure_parsed_url.is_fully_qualified ? AccountUrl(azure_parsed_url) : AccountUrl(secret, DEFAULT_DFS_ENDPOINT);
