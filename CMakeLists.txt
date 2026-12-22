@@ -15,6 +15,7 @@ set(EXTENSION_SOURCES
     src/azure_secret.cpp
     src/azure_filesystem.cpp
     src/azure_http_state.cpp
+    src/azure_http_transport.cpp
     src/azure_storage_account_client.cpp
     src/azure_blob_filesystem.cpp
     src/azure_dfs_filesystem.cpp

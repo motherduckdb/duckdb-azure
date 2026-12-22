@@ -1,5 +1,6 @@
 #include "azure_storage_account_client.hpp"
 
+#include "azure_http_transport.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_opener.hpp"
@@ -17,7 +18,6 @@
 #include <unordered_set>
 
 #include <azure/core/credentials/token_credential_options.hpp>
-#include <azure/core/http/curl_transport.hpp>
 #include <azure/core/resource_identifier.hpp>
 #include <azure/identity/azure_cli_credential.hpp>
 #include <azure/identity/chained_token_credential.hpp>
@@ -323,83 +323,15 @@ CreateAccessTokenCredential(const KeyValueSecret &secret) {
 	return std::make_shared<AccessTokenCredential>(access_token);
 }
 
-static std::shared_ptr<Azure::Core::Http::HttpTransport>
-CreateCurlTransport(const std::string &proxy, const std::string &proxy_username, const std::string &proxy_password) {
-	Azure::Core::Http::CurlTransportOptions curl_transport_options;
-
-	if (!proxy.empty()) {
-		curl_transport_options.Proxy = proxy;
-	}
-
-	if (!proxy_username.empty()) {
-		curl_transport_options.ProxyUsername = proxy_username;
-	}
-
-	if (!proxy_password.empty()) {
-		curl_transport_options.ProxyPassword = proxy_password;
-	}
-
-	const char *ca_info = std::getenv("CURL_CA_INFO");
-#if !defined(_WIN32) && !defined(__APPLE__)
-	if (!ca_info) {
-		// https://github.com/Azure/azure-sdk-for-cpp/issues/4983
-		// https://github.com/Azure/azure-sdk-for-cpp/issues/4738
-		for (const auto *path : {
-		         "/etc/ssl/certs/ca-certificates.crt",                // Debian/Ubuntu/Gentoo etc.
-		         "/etc/pki/tls/certs/ca-bundle.crt",                  // Fedora/RHEL 6
-		         "/etc/ssl/ca-bundle.pem",                            // OpenSUSE
-		         "/etc/pki/tls/cacert.pem",                           // OpenELEC
-		         "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // CentOS/RHEL 7
-		         "/etc/ssl/cert.pem"                                  // Alpine Linux
-		     }) {
-			if (FILE *f = fopen(path, "r")) {
-				fclose(f);
-				ca_info = path;
-				break;
-			}
-		}
-	}
-#endif
-	if (ca_info) {
-		curl_transport_options.CAInfo = ca_info;
-	}
-
-	const char *ca_path = std::getenv("CURL_CA_PATH");
-	if (ca_path) {
-		curl_transport_options.CAPath = ca_path;
-	}
-
-	return std::make_shared<Azure::Core::Http::CurlTransport>(curl_transport_options);
-}
-
-static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(const std::string &transport_option_type,
-                                                                         const std::string &proxy,
-                                                                         const std::string &proxy_username,
-                                                                         const std::string &proxy_password) {
-	Azure::Core::Http::Policies::TransportOptions transport_options;
-	if (transport_option_type == "default") {
-#if !defined(_WIN32) && !defined(__APPLE__)
-		// The bundled curl can have a build-time CA path absent on the host; search common runtime locations.
-		transport_options.Transport = CreateCurlTransport(proxy, proxy_username, proxy_password);
-#else
-		if (!proxy.empty()) {
-			transport_options.HttpProxy = proxy;
-		}
-
-		if (!proxy_username.empty()) {
-			transport_options.ProxyUserName = proxy_username;
-		}
-
-		if (!proxy_password.empty()) {
-			transport_options.ProxyPassword = proxy_password;
-		}
-#endif
-	} else if (transport_option_type == "curl") {
-		transport_options.Transport = CreateCurlTransport(proxy, proxy_username, proxy_password);
-	} else {
+static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(optional_ptr<FileOpener> opener,
+                                                                         const std::string &transport_option_type,
+                                                                         const AzureProxyOptions &proxy_options) {
+	// Both name the only transport there is
+	if (transport_option_type != "default" && transport_option_type != "curl") {
 		throw InvalidInputException("transport_option_type cannot take value '%s'", transport_option_type);
 	}
-
+	Azure::Core::Http::Policies::TransportOptions transport_options;
+	transport_options.Transport = CreateHTTPUtilTransport(opener, proxy_options);
 	return transport_options;
 }
 
@@ -431,7 +363,7 @@ static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(optiona
 		http_proxy_password = http_proxy_password_val.ToString();
 	}
 
-	return GetTransportOptions(transport_option_type, http_proxy, http_proxy_username, http_proxy_password);
+	return GetTransportOptions(opener, transport_option_type, {http_proxy, http_proxy_username, http_proxy_password});
 }
 
 static Azure::Storage::Blobs::BlobServiceClient
@@ -521,6 +453,7 @@ GetManagedIdentityCredential(optional_ptr<FileOpener> opener, const KeyValueSecr
 	using namespace Azure::Identity;
 
 	ManagedIdentityCredentialOptions mi_cred_options;
+	mi_cred_options.Transport = tp_opts;
 	AddTokenRetryStatusCodes(mi_cred_options);
 
 	auto client_id = secret.TryGetValue("client_id");
@@ -674,7 +607,8 @@ static Azure::Core::Http::Policies::TransportOptions GetTransportOptions(optiona
 	auto http_proxy_user_name = TryGetCurrentSetting(opener, "azure_proxy_user_name");
 	auto http_proxy_password = TryGetCurrentSetting(opener, "azure_proxy_password");
 
-	return GetTransportOptions(azure_transport_option_type, http_proxy, http_proxy_user_name, http_proxy_password);
+	return GetTransportOptions(opener, azure_transport_option_type,
+	                           {http_proxy, http_proxy_user_name, http_proxy_password});
 }
 
 static Azure::Storage::Blobs::BlobServiceClient GetBlobStorageAccountClient(optional_ptr<FileOpener> opener,
